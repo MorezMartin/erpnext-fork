@@ -1620,11 +1620,17 @@ def validate_conversion_rate(args, meta):
 		get_field_precision(meta.get_field("conversion_rate"), frappe._dict({"fields": args})),
 	)
 
+<<<<<<< HEAD
 	if args.price_list:
 		if not args.plc_conversion_rate and args.price_list_currency == frappe.db.get_value(
 			"Price List", args.price_list, "currency", cache=True
 		):
 			args.plc_conversion_rate = 1.0
+=======
+	if ctx.price_list:
+		if not ctx.plc_conversion_rate and ctx.price_list_currency == company_currency:
+			ctx.plc_conversion_rate = 1.0
+>>>>>>> 37a8869 (fix: do not take a missing price list exchange rate as 1)
 
 		# validate price list currency conversion rate
 		if not args.get("price_list_currency"):
@@ -1957,11 +1963,15 @@ def get_price_list_currency_and_exchange_rate(args):
 			or plc_conversion_rate
 		)
 
+	if price_list_currency == company_currency:
+		plc_conversion_rate = 1
+
 	return frappe._dict(
 		{
 			"price_list_currency": price_list_currency,
 			"price_list_uom_dependant": price_list_uom_dependant,
-			"plc_conversion_rate": plc_conversion_rate or 1,
+			# left at 0 when no rate is found, so that validate_conversion_rate asks for it
+			"plc_conversion_rate": flt(plc_conversion_rate),
 		}
 	)
 
