@@ -1628,10 +1628,13 @@ def validate_conversion_rate(args, meta):
 			args.plc_conversion_rate = 1.0
 =======
 	if ctx.price_list:
+<<<<<<< HEAD
 		if not ctx.plc_conversion_rate and ctx.price_list_currency == company_currency:
 			ctx.plc_conversion_rate = 1.0
 >>>>>>> 37a8869 (fix: do not take a missing price list exchange rate as 1)
 
+=======
+>>>>>>> 1992701 (refactor: drop the company currency defaults for the price list rate)
 		# validate price list currency conversion rate
 		if not args.get("price_list_currency"):
 			throw(_("Price List Currency not selected"))
@@ -1962,9 +1965,6 @@ def get_price_list_currency_and_exchange_rate(args):
 			)
 			or plc_conversion_rate
 		)
-
-	if price_list_currency == company_currency:
-		plc_conversion_rate = 1
 
 	return frappe._dict(
 		{
