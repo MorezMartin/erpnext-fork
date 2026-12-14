@@ -537,6 +537,81 @@ class TestEmailDigest(FrappeTestCase):
 		self.assertEqual(after["value"], before["value"])
 		self.assertEqual(after["last_value"] - before["last_value"], quotation.base_grand_total)
 
+<<<<<<< HEAD
+=======
+	def test_purchase_orders_items_overdue_list_is_filtered_by_company(self):
+		digest = create_email_digest(
+			company="_Test Company",
+			frequency="Daily",
+			purchase_orders_items_overdue=1,
+			name="Test Email Digest PO Company Filter",
+		)
+		backdate = add_days(today(), -1)
+
+		po1 = create_purchase_order(transaction_date=backdate, do_not_save=True)
+		po1.schedule_date = backdate
+		po1.items[0].schedule_date = backdate
+		po1.insert()
+		po1.submit()
+
+		po2 = create_purchase_order(
+			company="_Test Company 1",
+			warehouse="Stores - _TC1",
+			transaction_date=backdate,
+			do_not_save=True,
+		)
+		po2.schedule_date = backdate
+		po2.items[0].schedule_date = backdate
+		# INR price list on a USD company
+		po2.plc_conversion_rate = 0.012
+		po2.insert()
+		po2.submit()
+
+		overdue_items = digest.get_purchase_orders_items_overdue_list()
+
+		self.assertIn(po1.name, overdue_items)
+		self.assertNotIn(po2.name, overdue_items)
+
+	def test_get_todo_list_priority_and_date_ordering(self):
+		"""Original SQL ordered by `field(priority,'High','Medium','Low') asc, date asc`: MySQL
+		FIELD() returns 0 for empty/unknown priority (sorts FIRST under asc) and MariaDB sorts NULL
+		dates FIRST. The conversion preserves this: the priority CASE uses else_(0) (unknown/empty
+		priority sorts FIRST) and IfNull(date,'1000-01-01') keeps NULL dates FIRST, so the LIMIT-20
+		slice is identical on both engines. The two assertions below exercise both branches and would
+		fail if either sentinel were flipped to sort those rows last."""
+		user = "_test_todo_order@example.com"
+		if not frappe.db.exists("User", user):
+			frappe.get_doc(
+				{"doctype": "User", "email": user, "first_name": "Todo Order", "send_welcome_email": 0}
+			).insert(ignore_permissions=True)
+
+		def mk(desc, priority, date):
+			td = frappe.get_doc(
+				{
+					"doctype": "ToDo",
+					"description": desc,
+					"assigned_by": user,
+					"status": "Open",
+					"priority": "Medium",
+				}
+			).insert(ignore_permissions=True)
+			frappe.db.set_value("ToDo", td.name, {"priority": priority, "date": date}, update_modified=False)
+			return td.name
+
+		empty_pri = mk("empty-priority", "", "2020-01-01")
+		high_dated = mk("high-dated", "High", "2020-06-15")
+		high_nulldate = mk("high-nulldate", "High", None)
+		mk("low", "Low", "2020-03-01")
+
+		rows = frappe.new_doc("Email Digest").get_todo_list(user_id=user)
+		order = [r.name for r in rows]
+
+		# unknown/empty priority (FIELD()=0) must sort before High
+		self.assertLess(order.index(empty_pri), order.index(high_dated))
+		# within the High tier, a NULL date must sort before a real date (MariaDB NULLs-first)
+		self.assertLess(order.index(high_nulldate), order.index(high_dated))
+
+>>>>>>> 4029acd (test: set the price list exchange rate on the overdue purchase order of another company)
 
 def make_digest_test_user(email, system_user=False):
 	user = frappe.get_doc(
