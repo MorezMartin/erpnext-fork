@@ -2209,6 +2209,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		if (me.in_apply_price_list == true) return;
 
 		me.in_apply_price_list = true;
+<<<<<<< HEAD
 		return this.frm.call({
 			method: "erpnext.stock.get_item_details.apply_price_list",
 			args: {	args: args, doc: me.frm.doc },
@@ -2241,6 +2242,55 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		}).always(() => {
 			me.in_apply_price_list = false;
 		});
+=======
+		return this.frm
+			.call({
+				method: "erpnext.stock.get_item_details.apply_price_list",
+				args: { ctx: args, doc: me.frm.doc },
+				callback: function (r) {
+					if (!r.exc) {
+						frappe.run_serially([
+							() => {
+								if (r.message.parent.price_list_currency)
+									me.frm.set_value(
+										"price_list_currency",
+										r.message.parent.price_list_currency
+									);
+							},
+							() => {
+								// a rate of 0 means none was found, keep it so the user is asked for one
+								if (r.message.parent.price_list_currency)
+									me.frm.set_value(
+										"plc_conversion_rate",
+										r.message.parent.plc_conversion_rate
+									);
+							},
+							() => {
+								if (args.items.length) {
+									me._set_values_for_item_list(r.message.children);
+									$.each(r.message.children || [], function (i, d) {
+										me.apply_discount_on_item(
+											d,
+											d.doctype,
+											d.name,
+											"discount_percentage"
+										);
+									});
+								}
+							},
+							() => {
+								me.in_apply_price_list = false;
+							},
+						]);
+					} else {
+						me.in_apply_price_list = false;
+					}
+				},
+			})
+			.always(() => {
+				me.in_apply_price_list = false;
+			});
+>>>>>>> a92b43a (fix: keep a missing price list exchange rate on the form)
 	}
 
 	remove_pricing_rule(item, removed_pricing_rule, row_name) {
