@@ -2303,12 +2303,14 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		if (this.frm.doc.ignore_pricing_rule) {
 			let me = this;
 			let item_list = [];
+			let free_item_rows = [];
 
 			$.each(this.frm.doc["items"] || [], function (i, d) {
 				if (d.item_code) {
 					if (d.is_free_item) {
-						// Simply remove free items
-						me.frm.get_field("items").grid.grid_rows[i].remove();
+						// Collect free items: removing rows while iterating the live list
+						// skips the row that slides into the freed index.
+						free_item_rows.push(d.name);
 					} else {
 						item_list.push({
 							doctype: d.doctype,
@@ -2322,6 +2324,13 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 					}
 				}
 			});
+
+			free_item_rows.forEach((row_name) => {
+				const grid = me.frm.get_field("items").grid;
+				const idx = (me.frm.doc.items || []).findIndex((d) => d.name === row_name);
+				if (idx !== -1 && grid.grid_rows[idx]) grid.grid_rows[idx].remove();
+			});
+
 			return this.frm.call({
 				method: "erpnext.accounts.doctype.pricing_rule.pricing_rule.remove_pricing_rules",
 				type: "GET",
@@ -2542,6 +2551,7 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		}
 
 		this.apply_rule_on_other_items(items_rule_dict);
+		this.drop_stale_pricing_rule_details();
 		this.calculate_taxes_and_totals();
 	}
 
@@ -2687,6 +2697,27 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 			});
 	}
 
+	drop_stale_pricing_rule_details() {
+		// Pricing Rule Detail rows must follow the item rows: a deleted item, or an item
+		// whose rule was removed, must not leave a `rule_applied` row behind (orphan rows
+		// keep the indicator green on a row that carries no rule anymore).
+		const doc = this.frm.doc;
+		if (!Array.isArray(doc.pricing_rules)) return;
+
+		const applied_rules = (row) =>
+			String(row.pricing_rules || "")
+				.split(",")
+				.map((d) => d.trim())
+				.filter(Boolean);
+
+		doc.pricing_rules = doc.pricing_rules.filter((detail) => {
+			const row = (doc.items || []).find((d) => d.name === detail.child_docname);
+			return row && applied_rules(row).includes(detail.pricing_rule);
+		});
+
+		if (this.frm.refresh_field) this.frm.refresh_field("pricing_rules");
+	}
+
 	remove_pricing_rule(item, removed_pricing_rule, row_name) {
 		let me = this;
 		const fields = [
@@ -2740,6 +2771,8 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 				Object.assign(d, item);
 			});
 		}
+
+		this.drop_stale_pricing_rule_details();
 	}
 
 	trigger_price_list_rate() {
