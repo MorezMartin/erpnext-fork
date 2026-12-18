@@ -35,6 +35,38 @@ CUMULATIVE_APPLICABLE_FOR_FIELDS = {
 	"Supplier Group": "supplier_group",
 }
 
+RULE_RESOLUTION_LEGACY = "Legacy"
+RULE_RESOLUTION_MODERN = "Modern"
+
+# Modern resolution: item scope rank, the higher the more specific
+MODERN_APPLY_ON_RANK = {"Item Code": 3, "Item Group": 2, "Brand": 1}
+
+# Modern resolution: party rank, ordered from the most to the least specific
+MODERN_RECIPIENT_FIELDS = (
+	("customer", "supplier"),
+	("customer_group", "supplier_group"),
+	("territory",),
+	("sales_partner",),
+	("utm_campaign", "campaign"),
+)
+
+
+def get_pricing_rule_resolution():
+	"""Return the configured pricing rule resolution mode, `Legacy` or `Modern`.
+
+	The value lives in the `Pricing Rule Settings` single, defaulting to `Legacy`
+	so that existing sites keep the historical behaviour untouched.
+	"""
+	try:
+		mode = frappe.get_cached_value("Pricing Rule Settings", None, "rule_resolution")
+	except Exception:
+		return RULE_RESOLUTION_LEGACY
+
+	if mode == RULE_RESOLUTION_MODERN:
+		return RULE_RESOLUTION_MODERN
+
+	return RULE_RESOLUTION_LEGACY
+
 
 def has_enabled_pricing_rules(transaction_type):
 	if transaction_type not in ("buying", "selling"):
@@ -49,6 +81,13 @@ def has_enabled_pricing_rules(transaction_type):
 
 
 def get_pricing_rules(args, doc=None):
+	if get_pricing_rule_resolution() == RULE_RESOLUTION_MODERN:
+		return get_pricing_rules_modern(args, doc)
+
+	return get_pricing_rules_legacy(args, doc)
+
+
+def get_pricing_rules_legacy(args, doc=None):
 	pricing_rules = []
 	values = {}
 
@@ -91,6 +130,295 @@ def get_pricing_rules(args, doc=None):
 			rules.append(pricing_rule)
 
 	return rules
+
+
+def get_pricing_rules_modern(args, doc=None):
+	"""Select pricing rules with the modern resolution pipeline.
+
+	Only reachable when `Pricing Rule Settings.rule_resolution` is `Modern`.
+
+	1. Filter: disabled rules, transaction direction, parties, dates and price list are
+	   already handled by `_get_pricing_rules`. Candidates are deduplicated by rule name, a
+	   rule seen through two item scopes is a single entry. Coupon based rules without a
+	   valid coupon on the document are dropped here, before they can block or outrank
+	   another rule. Condition, currency and quantity/amount thresholds follow; every
+	   discarded rule is kept with the reason it was discarded.
+	2. Specificity: only the most specific (item scope, party) level survives,
+	   `has_priority` is ignored in this mode.
+	3. Priority chain inside that level: descending priority, a rule with
+	   `apply_multiple_pricing_rules` lets the next lower priority join the chain. A priority
+	   holding at least one rule without the flag closes the chain after that level, whatever
+	   the sort order picked as head; a `Rate` rule always closes it. Rules apply in chain
+	   order and the discounts/margins accumulate additively on `price_list_rate`, each one
+	   being a percentage of that base rate: `apply_price_discount_rule` (left untouched) is
+	   not compounding them, a compounded rate only appears through its own
+	   `apply_discount_on_rate` flag.
+	4. Conflict: an undecidable tie raises `MultiplePricingRuleConflict` naming every rule
+	   linked to the tie, flagged or not, and why each one is discarded.
+	"""
+	if not has_enabled_pricing_rules(args.transaction_type):
+		return None
+
+	coupon_pricing_rule = (
+		frappe.get_cached_value("Coupon Code", args.coupon_code, "pricing_rule")
+		if args.get("coupon_code")
+		else None
+	)
+
+	values = {}
+	rejected = []
+	candidates = []
+	seen = set()
+	for apply_on in ("Item Code", "Item Group", "Brand"):
+		for rule in _get_pricing_rules(apply_on, args, values):
+			# one rule is one candidate, even when two item scopes return it
+			if rule.get("name") in seen:
+				continue
+
+			seen.add(rule.get("name"))
+
+			if rule.coupon_code_based and rule.name != coupon_pricing_rule:
+				rejected.append((rule, _("coupon based rule without a matching coupon on the document")))
+				continue
+
+			candidates.append(rule)
+
+	applied_rules = modern_filter_candidates(candidates, rejected, args, doc)
+	if not applied_rules:
+		return modern_get_suggestion(candidates, args)
+
+	rules = modern_select_rules(applied_rules, rejected, args)
+	for rule in rules:
+		if rule.get("item_code") and args.get("variant_of"):
+			rule.variant_of = args.get("variant_of")
+		else:
+			rule.variant_of = None
+
+	return rules
+
+
+def modern_filter_candidates(candidates, rejected, args, doc=None):
+	"""Keep the rules that pass condition, currency and quantity/amount thresholds."""
+	filtered = []
+	for rule in candidates:
+		if rule.get("condition") and doc:
+			try:
+				if not frappe.safe_eval(rule.condition, None, doc.as_dict()):
+					rejected.append((rule, _("condition is not satisfied")))
+					continue
+			except Exception:
+				frappe.log_error(
+					title=f"Pricing Rule condition failed to evaluate: {rule.name}",
+					reference_doctype="Pricing Rule",
+					reference_name=rule.name,
+				)
+				rejected.append((rule, _("condition failed to evaluate")))
+				continue
+
+		# Deliberate divergence with legacy, legacy keeps its quirk: `filter_pricing_rules`
+		# only filters on currency when more than one rule is left and drops the filter when
+		# nothing matches, so a lone rule in a foreign currency still applies there. Modern
+		# filters every candidate here, the document currency is a selection criterion.
+		if rule.get("currency") and args.get("currency") and rule.currency != args.get("currency"):
+			rejected.append(
+				(
+					rule,
+					_("currency {0} differs from the document currency {1}").format(
+						rule.currency, args.get("currency")
+					),
+				)
+			)
+			continue
+
+		if not modern_matches_qty_amount(rule, args, doc):
+			rejected.append((rule, _("quantity or amount thresholds are not met")))
+			continue
+
+		filtered.append(rule)
+
+	return filtered
+
+
+def modern_matches_qty_amount(rule, args, doc=None):
+	stock_qty = flt(args.get("stock_qty"))
+	amount = flt(args.get("price_list_rate")) * flt(args.get("qty"))
+
+	if doc and (rule.get("mixed_conditions") or rule.get("is_cumulative") or rule.get("apply_rule_on_other")):
+		pr_doc = frappe.get_cached_doc("Pricing Rule", rule.name)
+
+		if rule.get("mixed_conditions"):
+			stock_qty, amount, items = get_qty_and_rate_for_mixed_conditions(doc, pr_doc, args)
+			rule.apply_rule_on_other_items = items
+		elif rule.get("is_cumulative"):
+			cumulative_qty, cumulative_amount = get_cumulative_qty_and_amount_for_row(pr_doc, args, doc)
+			stock_qty += cumulative_qty
+			amount += cumulative_amount
+
+		if rule.get("apply_rule_on_other") and not rule.get("mixed_conditions"):
+			matched_rules = get_qty_and_rate_for_other_item(doc, pr_doc, [rule], args)
+			return bool(matched_rules)
+
+	return bool(filter_pricing_rules_for_qty_amount(stock_qty, amount, [rule], args))
+
+
+def modern_get_specificity(rule):
+	"""Return the (item scope rank, party rank) level of a rule, higher means more specific."""
+	return (MODERN_APPLY_ON_RANK.get(rule.get("apply_on"), 0), modern_get_recipient_rank(rule))
+
+
+def modern_get_recipient_rank(rule):
+	for index, fields in enumerate(MODERN_RECIPIENT_FIELDS):
+		if any(rule.get(field) for field in fields):
+			return len(MODERN_RECIPIENT_FIELDS) - index
+
+	return 0
+
+
+def modern_select_rules(candidates, rejected=None, args=None):
+	"""Pick the rules of the most specific level, then walk the priority chain downwards."""
+	rejected = [] if rejected is None else rejected
+	args = {} if args is None else args
+
+	if not candidates:
+		return []
+
+	winning_level = max(modern_get_specificity(rule) for rule in candidates)
+	level_rules = []
+	for rule in candidates:
+		specificity = modern_get_specificity(rule)
+		if specificity == winning_level:
+			level_rules.append(rule)
+		else:
+			rejected.append(
+				(
+					rule,
+					_("level {0} is less specific than the winning level {1}").format(
+						specificity, winning_level
+					),
+				)
+			)
+
+	# descending priority, rule name only makes the order deterministic inside a level
+	remaining = sorted(level_rules, key=lambda rule: (-cint(rule.get("priority")), rule.get("name") or ""))
+	selected = []
+
+	while remaining:
+		priority = cint(remaining[0].get("priority"))
+		group = [rule for rule in remaining if cint(rule.get("priority")) == priority]
+		remaining = [rule for rule in remaining if cint(rule.get("priority")) != priority]
+
+		non_flagged = [rule for rule in group if not rule.get("apply_multiple_pricing_rules")]
+		if len(non_flagged) > 1:
+			if not args.get("for_shopping_cart"):
+				for rule in remaining:
+					rejected.append(
+						(
+							rule,
+							_("chain not evaluated, undecidable tie at priority {0}").format(priority),
+						)
+					)
+
+				raise_modern_conflict(non_flagged, rejected, group)
+
+			for rule in non_flagged[1:]:
+				rejected.append(
+					(
+						rule,
+						_(
+							"same priority {0}, same specificity, first rule kept for the shopping cart"
+						).format(priority),
+					)
+				)
+
+		head = group[0]
+		reported = {rule.get("name") for rule in non_flagged[1:]} if len(non_flagged) > 1 else set()
+		for rule in group[1:]:
+			if rule.get("name") in reported:
+				continue
+
+			rejected.append(
+				(
+					rule,
+					_("same priority {0} as {1}, only one rule per priority joins the chain").format(
+						priority, head.get("name")
+					),
+				)
+			)
+
+		selected.append(head)
+
+		# a priority holding at least one rule without the flag closes the chain after that
+		# level, whatever the sort order picked as head; a Rate rule always closes it
+		if head.get("rate_or_discount") == "Rate":
+			closing_reason = _("chain closed by {0}, a Rate rule always closes the chain").format(
+				head.get("name")
+			)
+		elif any(not rule.get("apply_multiple_pricing_rules") for rule in group):
+			closing_reason = _(
+				"chain closed by priority {0}, at least one of its rules does not allow multiple pricing rules"
+			).format(priority)
+		else:
+			closing_reason = None
+
+		if closing_reason:
+			for rule in remaining:
+				rejected.append((rule, closing_reason))
+			remaining = []
+
+	return selected
+
+
+def raise_modern_conflict(tied_rules, rejected, same_priority_rules=None):
+	"""Raise the conflict naming every rule linked to it and why each one is discarded.
+
+	`tied_rules` are the rules that make the tie undecidable (same priority, same
+	specificity, none allowing multiple pricing rules). `same_priority_rules` is the whole
+	priority group: rules that allow multiple pricing rules sit in the same undecidable
+	tie and must be reported too. `rejected` carries every other discarded rule.
+	"""
+	tied_names = {rule.get("name") for rule in tied_rules}
+	priority = cint(tied_rules[0].get("priority"))
+	reasons = {}
+
+	for rule in same_priority_rules or tied_rules:
+		name = rule.get("name")
+		if name in tied_names:
+			reasons[name] = _(
+				"same priority {0} and same specificity, and several of these rules do not allow multiple pricing rules"
+			).format(priority)
+		else:
+			reasons[name] = _(
+				"same priority {0}, it allows multiple pricing rules but the tie between the rules that do not is undecidable, only one rule per priority can join the chain"
+			).format(priority)
+
+	for rule, reason in rejected:
+		reasons.setdefault(rule.get("name"), reason)
+
+	details = "\n".join(f"- {name}: {reason}" for name, reason in reasons.items())
+
+	frappe.throw(
+		_(
+			"Multiple Price Rules exist with the same criteria, please resolve conflict by assigning priority. Discarded rules:\n{0}"
+		).format(details),
+		MultiplePricingRuleConflict,
+	)
+
+
+def modern_get_suggestion(candidates, args):
+	stock_qty = flt(args.get("stock_qty"))
+	amount = flt(args.get("price_list_rate")) * flt(args.get("qty"))
+
+	for rule in candidates:
+		if not rule.get("threshold_percentage"):
+			continue
+
+		msg = validate_quantity_and_amount_for_suggestion(
+			rule, stock_qty, amount, args.get("item_code"), args.get("transaction_type")
+		)
+		if msg:
+			return [{"suggestion": msg, "item_code": args.get("item_code")}]
+
+	return []
 
 
 def sorted_by_priority(pricing_rules, args, doc=None):

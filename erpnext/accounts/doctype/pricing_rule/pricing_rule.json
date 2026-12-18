@@ -643,7 +643,7 @@
   },
   {
    "default": "0",
-   "description": "Enable this checkbox even if you want to set the zero priority",
+   "description": "Enable this checkbox even if you want to set the zero priority. Ignored in Modern mode (Pricing Rule Settings)",
    "fieldname": "has_priority",
    "fieldtype": "Check",
    "label": "Has Priority"
