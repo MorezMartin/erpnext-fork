@@ -31,6 +31,25 @@ hole, exactly like jQuery — that is what makes the free-item removal defect ob
 `frappe.model.set_value` writes silently (no recursive field triggers), so assertions read
 the settled row state.
 
+## Pricing refresh traffic (P3 — pricing-perf)
+
+```bash
+node erpnext/tests/pricing_lifecycle/pricing_perf.test.js .
+python3 erpnext/tests/pricing_lifecycle/pricing_perf_selftest.py \
+	--baseline /opt/data/cache/tmp/pricing-perf-base/utils.py
+```
+
+`pricing_perf.test.js` counts the server calls the client sends for a 20-row document:
+20 pricing triggers collapse into one batched call, later unit triggers only carry the
+touched rows and a projected document. `pricing_perf_selftest.py` counts the server side
+of the same refresh on the real `pricing_rule/utils.py` (stubbed framework, fixture
+candidate table): candidate SQL calls per (item_code, uom, party) and `doc.as_dict()`
+calls per document, plus a rule-by-rule parity check against the baseline module.
+
+`perf_red_controls.py` reverts each piece of the speed-up in a throwaway tree under
+`/opt/data/cache/tmp/pricing-perf-red` and checks the matching counter fails while the
+lifecycle matrix and the modern resolution suite stay green.
+
 ## Red controls
 
 ```bash

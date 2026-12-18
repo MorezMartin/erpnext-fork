@@ -435,6 +435,10 @@ def apply_pricing_rule(args: str | dict, doc: str | dict | Document | None = Non
 	item_list = args.get("items")
 	args.pop("items")
 
+	# One document for the whole batch: rebuilding it per row re-parsed and re-validated
+	# the transaction on every line of a multi-row refresh.
+	doc = load_pricing_document(doc)
+
 	item_code_list = tuple(item.get("item_code") for item in item_list)
 	query_items = frappe.get_all(
 		"Item",
@@ -475,6 +479,19 @@ def update_pricing_rule_uom(pricing_rule, args):
 			pricing_rule.uom = row.uom
 
 
+def load_pricing_document(doc):
+	"""Materialise the transaction document handed to the pricing engine, once."""
+	if doc is None or isinstance(doc, Document):
+		return doc
+
+	doc = frappe.parse_json(doc)
+
+	if doc:
+		doc = frappe.get_doc(doc)
+
+	return doc
+
+
 def get_pricing_rule_for_item(args, doc=None, for_validate=False):
 	from erpnext.accounts.doctype.pricing_rule.utils import (
 		get_applied_pricing_rules,
@@ -482,10 +499,7 @@ def get_pricing_rule_for_item(args, doc=None, for_validate=False):
 		get_product_discount_rule,
 	)
 
-	doc = frappe.parse_json(doc)
-
-	if doc:
-		doc = frappe.get_doc(doc)
+	doc = load_pricing_document(doc)
 
 	if args.get("is_free_item") or args.get("parenttype") == "Material Request":
 		return {}

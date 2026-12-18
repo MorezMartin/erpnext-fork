@@ -68,6 +68,119 @@ def get_pricing_rule_resolution():
 	return RULE_RESOLUTION_LEGACY
 
 
+# Working set of one pricing resolution pass. Held on `frappe.local`, so it dies with the
+# request: a rule resolved for one document is never served to the next request.
+PRICING_RULE_CACHE_ATTR = "_pricing_rule_resolution_cache"
+
+# Everything `_get_pricing_rules` reads besides the item scope itself. A candidate set is
+# only reusable when all of it is identical, otherwise the SQL would have selected
+# different rules.
+CANDIDATE_CONTEXT_FIELDS = (
+	"transaction_type",
+	"doctype",
+	"name",
+	"company",
+	"currency",
+	"price_list",
+	"customer",
+	"customer_group",
+	"territory",
+	"supplier",
+	"supplier_group",
+	"campaign",
+	"utm_campaign",
+	"sales_partner",
+	"warehouse",
+	"set_warehouse",
+	"uom",
+	"stock_uom",
+	"variant_of",
+	"transaction_date",
+	"posting_date",
+)
+
+
+def get_pricing_rule_request_cache():
+	"""Pricing candidates and condition contexts of the current request."""
+	local = getattr(frappe, "local", None)
+	if local is None:
+		return None
+
+	cache = getattr(local, PRICING_RULE_CACHE_ATTR, None)
+	if cache is None:
+		cache = {
+			"candidates": {},
+			"condition_contexts": {},
+			"stats": dict.fromkeys(
+				(
+					"candidate_resolutions",
+					"candidate_cache_hits",
+					"condition_context_builds",
+					"condition_context_hits",
+					"condition_evaluations",
+				),
+				0,
+			),
+		}
+		setattr(local, PRICING_RULE_CACHE_ATTR, cache)
+
+	return cache
+
+
+def clear_pricing_rule_request_cache():
+	cache = get_pricing_rule_request_cache()
+	if cache is not None:
+		cache["candidates"].clear()
+		cache["condition_contexts"].clear()
+
+
+def get_pricing_rule_request_stats():
+	cache = get_pricing_rule_request_cache()
+	return dict(cache["stats"]) if cache else {}
+
+
+def _count_pricing_rule_stat(field):
+	cache = get_pricing_rule_request_cache()
+	if cache is not None:
+		cache["stats"][field] = cache["stats"].get(field, 0) + 1
+
+
+def get_condition_context(doc):
+	"""Namespace handed to `frappe.safe_eval` when evaluating a rule condition.
+
+	`doc.as_dict()` copies the whole document. Doing it per rule and per row was the
+	dominant cost of a multi-row refresh, so it is built once per document and memoised
+	on the instance: the context then cannot outlive the document that produced it.
+	"""
+	if doc is None:
+		return None
+
+	cache = get_pricing_rule_request_cache()
+	contexts = cache["condition_contexts"] if cache is not None else None
+
+	if contexts is not None:
+		entry = contexts.get(id(doc))
+		if entry is not None and entry[0] is doc:
+			_count_pricing_rule_stat("condition_context_hits")
+			return entry[1]
+
+	context = doc.as_dict()
+
+	if contexts is not None:
+		# hold the document itself: no id reuse can hand a collected document the
+		# context of another one.
+		contexts[id(doc)] = (doc, context)
+
+	_count_pricing_rule_stat("condition_context_builds")
+	return context
+
+
+def _candidate_cache_key(apply_on, args):
+	return (apply_on, args.get(frappe.scrub(apply_on))) + tuple(
+		args.get(field) for field in CANDIDATE_CONTEXT_FIELDS
+	)
+
+
 def has_enabled_pricing_rules(transaction_type):
 	if transaction_type not in ("buying", "selling"):
 		return bool(frappe.db.count("Pricing Rule", cache=True))
@@ -200,10 +313,12 @@ def get_pricing_rules_modern(args, doc=None):
 def modern_filter_candidates(candidates, rejected, args, doc=None):
 	"""Keep the rules that pass condition, currency and quantity/amount thresholds."""
 	filtered = []
+	context = get_condition_context(doc) if doc else None
 	for rule in candidates:
 		if rule.get("condition") and doc:
 			try:
-				if not frappe.safe_eval(rule.condition, None, doc.as_dict()):
+				_count_pricing_rule_stat("condition_evaluations")
+				if not frappe.safe_eval(rule.condition, None, context):
 					rejected.append((rule, _("condition is not satisfied")))
 					continue
 			except Exception:
@@ -444,10 +559,12 @@ def sorted_by_priority(pricing_rules, args, doc=None):
 def filter_pricing_rule_based_on_condition(pricing_rules, doc=None):
 	filtered_pricing_rules = []
 	if doc:
+		context = get_condition_context(doc)
 		for pricing_rule in pricing_rules:
 			if pricing_rule.condition:
 				try:
-					if frappe.safe_eval(pricing_rule.condition, None, doc.as_dict()):
+					_count_pricing_rule_stat("condition_evaluations")
+					if frappe.safe_eval(pricing_rule.condition, None, context):
 						filtered_pricing_rules.append(pricing_rule)
 				except Exception:
 					frappe.log_error(
@@ -472,6 +589,16 @@ def _get_pricing_rules(apply_on, args, values):
 	# interpolated into the query below as a column name
 	if args.transaction_type not in ("buying", "selling"):
 		frappe.throw(_("Invalid Transaction Type"))
+
+	cache = get_pricing_rule_request_cache()
+	cache_key = _candidate_cache_key(apply_on, args) if cache is not None else None
+	if cache is not None:
+		cached = cache["candidates"].get(cache_key)
+		if cached is not None:
+			_count_pricing_rule_stat("candidate_cache_hits")
+			# callers rewrite `uom`, `variant_of` and `apply_rule_on_other_items` on
+			# these rows: hand out copies so the cached set stays pristine.
+			return [copy.copy(row) for row in cached]
 
 	child_doc = f"`tabPricing Rule {apply_on}`"
 
@@ -511,6 +638,7 @@ def _get_pricing_rules(apply_on, args, values):
 	conditions += " and coalesce(`tabPricing Rule`.for_price_list, '') in (%(price_list)s, '')"
 	values["price_list"] = args.get("price_list")
 
+	_count_pricing_rule_stat("candidate_resolutions")
 	pricing_rules = (
 		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-sql-format-injection -- transaction_type is validated; values use placeholders or are escaped
 		frappe.db.sql(
@@ -538,6 +666,9 @@ def _get_pricing_rules(apply_on, args, values):
 		)
 		or []
 	)
+
+	if cache is not None:
+		cache["candidates"][cache_key] = pricing_rules
 
 	return pricing_rules
 

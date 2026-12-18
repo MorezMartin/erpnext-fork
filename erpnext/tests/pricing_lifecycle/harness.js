@@ -278,6 +278,9 @@ function boot(root, opts) {
 		refresh_field: () => {},
 		__: (s) => s,
 		cur_frm: null,
+		// browser globals the controllers rely on (pricing refreshes are debounced)
+		setTimeout,
+		clearTimeout,
 	};
 	sandbox.globalThis = sandbox;
 	sandbox.window = sandbox;
@@ -329,6 +332,19 @@ function boot(root, opts) {
 		// each document gets a clean row registry, like a fresh browser page
 		ctx.rows.length = 0;
 		ctx.messages.length = 0;
+		// Server traffic counter for the perf checks: how many calls the client sends and
+		// how many rows each one carries.
+		ctx.counters = {
+			calls: {},
+			payloads: [],
+			reset() {
+				this.calls = {};
+				this.payloads = [];
+			},
+			count(method) {
+				return this.calls[method] || 0;
+			},
+		};
 		const doc = Object.assign(
 			{
 				doctype,
@@ -375,6 +391,12 @@ function boot(root, opts) {
 				copy_from_first_row: () => {},
 			},
 			call: (o) => {
+				ctx.counters.calls[o.method] = (ctx.counters.calls[o.method] || 0) + 1;
+				ctx.counters.payloads.push({
+					method: o.method,
+					rows: ((o.args && o.args.args && o.args.args.items) || []).length,
+					doc_rows: ((o.args && o.args.doc && o.args.doc.items) || []).length,
+				});
 				const p = (async () => {
 					const r = { exc: null, message: serverCall(frm, o.method, o) };
 					if (o.callback) await o.callback(r);
@@ -449,7 +471,7 @@ function boot(root, opts) {
 		frm.doc.pricing_rules = [];
 		ctrl.ctx = ctx;
 		ctrl.frappe = frappe;
-		return { frm, ctrl, doc, ctx };
+		return { frm, ctrl, doc, ctx, counters: ctx.counters };
 	};
 }
 
